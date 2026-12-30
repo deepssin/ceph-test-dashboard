@@ -2,6 +2,7 @@ import time
 
 import streamlit as st
 
+from libs.logging_config import configure_digest_logging
 from libs.storage import ensure_data_dir
 from libs.mail_reports import start_mail_scheduler
 from libs.refresh import (
@@ -105,6 +106,7 @@ pg = st.navigation(
     }
 )
 
+configure_digest_logging()
 ensure_data_dir()
 start_catalog()
 start_mail_scheduler()

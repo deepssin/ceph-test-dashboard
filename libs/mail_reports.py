@@ -27,6 +27,7 @@ from libs.reports.email import active_nightly_branches, nightly_runs_between, se
 from libs.reports.jobs import JobsStats
 from libs.reports.models import MailDelivery, NightlyMailCatalog
 from libs.reports.testruns import TestRunsStats
+from libs.logging_config import configure_digest_logging
 from libs.reports.utils import as_utc
 
 _LOG = logging.getLogger(__name__)
@@ -362,12 +363,14 @@ _scheduler_lock = threading.Lock()
 
 
 def _scheduled_report_job(report_id: str) -> None:
+    _LOG.info("Digest scheduled run starting: report=%s", report_id)
     try:
         cfg = get_digest_config()
     except Exception as exc:
         _LOG.warning("Report %s skipped (config): %s", report_id, exc)
         return
     if not cfg.get("enabled"):
+        _LOG.info("Report %s skipped ([digest] enabled = false)", report_id)
         return
     state = MailState.load(cfg["sqlite_path"])
     try:
@@ -376,11 +379,38 @@ def _scheduled_report_job(report_id: str) -> None:
         _LOG.exception("Scheduled report %s failed", report_id)
 
 
+def _log_scheduler_event(event) -> None:
+    from apscheduler.events import (
+        EVENT_JOB_ERROR,
+        EVENT_JOB_EXECUTED,
+        EVENT_JOB_MISSED,
+    )
+
+    job_id = getattr(event, "job_id", "?")
+    if event.code == EVENT_JOB_MISSED:
+        _LOG.warning(
+            "Digest cron missed: job=%s scheduled=%s",
+            job_id,
+            getattr(event, "scheduled_run_time", None),
+        )
+    elif event.code == EVENT_JOB_ERROR:
+        _LOG.error("Digest cron failed: job=%s", job_id, exc_info=event.exception)
+    elif event.code == EVENT_JOB_EXECUTED:
+        _LOG.info("Digest cron executed: job=%s", job_id)
+
+
 def start_mail_scheduler() -> None:
     """Register APScheduler cron jobs from ``templates/reports/*.toml`` (Streamlit process)."""
     global _scheduler
+    from apscheduler.events import (
+        EVENT_JOB_ERROR,
+        EVENT_JOB_EXECUTED,
+        EVENT_JOB_MISSED,
+    )
     from apscheduler.schedulers.background import BackgroundScheduler
     from apscheduler.triggers.cron import CronTrigger
+
+    configure_digest_logging()
 
     with _scheduler_lock:
         if _scheduler is not None:
@@ -414,6 +444,10 @@ def start_mail_scheduler() -> None:
                 id=f"mail_report_{report.id}",
                 replace_existing=True,
             )
+        scheduler.add_listener(
+            _log_scheduler_event,
+            EVENT_JOB_MISSED | EVENT_JOB_ERROR | EVENT_JOB_EXECUTED,
+        )
         scheduler.start()
         _scheduler = scheduler
         _LOG.info(
@@ -421,6 +455,12 @@ def start_mail_scheduler() -> None:
             len(reports),
             ", ".join(r.id for r in reports),
         )
+        for job in scheduler.get_jobs():
+            _LOG.info(
+                "Digest cron registered: job=%s next_run=%s",
+                job.id,
+                job.next_run_time,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -429,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     The Streamlit app schedules the same reports in-process; this entry point is
     for operators who need to trigger or debug mail without the full dashboard.
     """
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_digest_logging()
     parser = argparse.ArgumentParser(description="Ceph test dashboard scheduled mail reports")
     sub = parser.add_subparsers(dest="command", required=True)
 
